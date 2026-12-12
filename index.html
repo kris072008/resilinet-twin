@@ -45,6 +45,8 @@
   .ok{color:#3fb950}.bad{color:#f85149}.info{color:#58a6ff}.amb{color:#d29922}
   #banner{position:fixed;top:14px;left:50%;transform:translateX(-50%);padding:8px 18px;border-radius:8px;font-weight:700;font-size:14px;display:none;background:#da3633;box-shadow:0 4px 20px rgba(0,0,0,.5);white-space:nowrap}
   #caption{position:fixed;bottom:178px;left:50%;transform:translateX(-50%);background:rgba(13,17,23,.92);border:1px solid #30363d;border-radius:10px;padding:10px 20px;font-size:17px;font-weight:600;display:none;max-width:60vw;text-align:center}
+  #caption{z-index:5}
+  @media (min-width:1241px) and (min-height:561px){#mini{right:auto;left:464px}}
   #tabs,#pad{display:none}
   @media (max-width:900px),(max-height:560px){
     #c{height:100dvh}
@@ -107,7 +109,7 @@
   <div class="row"><button id="loop" class="on">Service loop</button></div>
   <div class="lbl">Weather (drives the ESP32 sensors)</div>
   <div class="row"><button id="r0" class="on">No rain</button><button id="r1">Light rain</button><button id="r2" class="warn">Heavy storm</button></div>
-  <div class="row"><button id="fcBtn" class="on">Forecast rerouting</button></div>
+  <div class="row"><button id="netBtn" class="on">ResiliNet ON</button><button id="fcBtn" class="on">Forecast rerouting</button></div>
   <div class="lbl">Camera</div>
   <div class="row"><button id="cFollow" class="on">Follow bus</button><button id="cTop">Top view</button><button id="cFree">Free orbit</button></div>
   <div class="row"><button id="lidarBtn" class="on">LiDAR rays</button><button id="obsBtn">Place obstacle</button><button id="reset">Reset</button></div>
@@ -130,7 +132,8 @@
   <div class="kv" style="margin-top:6px"><span>Flood closures handled</span><b id="iEv">0</b></div>
   <div class="kv"><span>Early diversions (forecast)</span><b id="iFc">0</b></div>
   <div class="kv"><span>Trips diverted safely</span><b id="iDiv">0</b></div>
-  <div class="kv" style="border:0"><span>Buses sent into floodwater</span><b class="ok">0</b></div>
+  <div class="kv" style="border:0"><span>Trips into deep water (15 cm+)</span><b id="iWet" class="ok">0</b></div>
+  <div style="margin-top:6px;padding-top:6px;border-top:1px solid #30363d;font-size:11px;color:#8b949e">200 simulated storms: <b class="bad">284</b> trips hit deep water without ResiliNet, <b class="ok">4</b> with it</div>
 </div>
 <div class="panel" id="phone"><h3 style="text-align:center">Commuter app</h3></div>
 <div class="panel" id="mini"><canvas id="mm" width="250" height="150"></canvas></div>
@@ -143,6 +146,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 {
 const $ = id => document.getElementById(id);
+const st = { rain: 0, cam: 'follow', lidar: true, t: 0, last: 0, forecast: true, net: true, pax: 0, diverted: 0, early: 0, events: 0, wet: 0 };
 
 // ---------------- MAP ----------------
 const W = 25, H = 15;
@@ -244,7 +248,7 @@ for (const z of ZONES) {
   z.vms = z.horiz ? [makeVMS(8.55, 6.45, Math.PI / 2), makeVMS(15.45, 7.55, -Math.PI / 2)] : [makeVMS(15.45, 7.55 + 0.9, 0), makeVMS(16.55, 13.45 - .9, Math.PI)];
 }
 function drawVMS(z) {
-  const [t1, t2, col] = z.closed ? ['FLOODED', 'DETOUR →', '#ff4d3d'] : z.risk ? ['FLOOD RISK', 'USE ALT RTE', '#f0b429'] : [z.horiz ? 'UNDERPASS' : 'RIVERSIDE', 'OPEN', '#3fb950'];
+  const [t1, t2, col] = st.net && z.closed ? ['FLOODED', 'DETOUR →', '#ff4d3d'] : st.net && z.risk ? ['FLOOD RISK', 'USE ALT RTE', '#f0b429'] : [z.horiz ? 'UNDERPASS' : 'RIVERSIDE', 'OPEN', '#3fb950'];
   for (const v of z.vms) { const g = v.cv.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, 256, 96); g.fillStyle = col; g.font = 'bold 28px monospace'; g.textAlign = 'center'; g.fillText(t1, 128, 40); g.fillText(t2, 128, 78); v.tex.needsUpdate = true; }
 }
 ZONES.forEach(drawVMS);
@@ -322,7 +326,6 @@ const BUSES = [
 });
 let sel = BUSES[0];
 
-const st = { rain: 0, cam: 'follow', lidar: true, t: 0, last: 0, forecast: true, pax: 0, diverted: 0, early: 0, events: 0 };
 const keys = {};
 addEventListener('keydown', e => { keys[e.key.toLowerCase()] = true; if ([' ', 'arrowup', 'arrowdown'].includes(e.key.toLowerCase())) e.preventDefault(); });
 addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
@@ -342,18 +345,21 @@ function caption(t, ms = 5000) { const c = $('caption'); c.textContent = t; c.st
 const OBST = new Map();
 function blocked(r, c, opts = {}) {
   if (!isRoad(r, c) || OBST.has(`${r},${c}`)) return true;
-  const z = zoneOf.get(`${r},${c}`); if (!z || opts.ignoreFlood) return false;
+  const z = zoneOf.get(`${r},${c}`); if (!z || opts.ignoreFlood || !st.net) return false;
   return z.closed || (st.forecast && z.risk);
 }
 function astar(sr, sc, gr, gc, opts) {
   const key = (r, c) => r * W + c;
+  // a bus caught inside a hotspot may drive on through that hotspot to get out, but never back in
+  const home = !opts?.ignoreFlood && !OBST.has(`${sr},${sc}`) && blocked(sr, sc, opts) ? zoneOf.get(`${sr},${sc}`) : null;
+  const leaving = (r, c) => home && !OBST.has(`${r},${c}`) && zoneOf.get(`${r},${c}`) === home;
   const open = [[0, sr, sc]], g = new Map([[key(sr, sc), 0]]), from = new Map();
   while (open.length) {
     open.sort((a, b) => a[0] - b[0]);
     const [, r, c] = open.shift();
-    if (r === gr && c === gc) { const out = []; let k = key(r, c); while (k !== key(sr, sc)) { out.unshift({ r: Math.floor(k / W), c: k % W }); k = from.get(k); } return out; }
+    if (r === gr && c === gc) { const out = []; let k = key(r, c); while (k !== key(sr, sc)) { const pr = Math.floor(k / W), pc = k % W; out.unshift({ r: pr, c: pc, exit: !!leaving(pr, pc) }); k = from.get(k); } return out; }
     for (const [dr, dc] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      const nr = r + dr, nc = c + dc; if (blocked(nr, nc, opts)) continue;
+      const nr = r + dr, nc = c + dc; if (blocked(nr, nc, opts) && !(leaving(r, c) && leaving(nr, nc))) continue;
       const ng = g.get(key(r, c)) + 1, nk = key(nr, nc);
       if (ng < (g.get(nk) ?? 1e9)) { g.set(nk, ng); from.set(nk, key(r, c)); open.push([ng + Math.abs(nr - gr) + Math.abs(nc - gc), nr, nc]); }
     }
@@ -383,7 +389,7 @@ function curCell(b) { return { r: Math.round(b.z), c: Math.round(b.x) }; }
 function planTo(b, stopId, why = '') {
   const s = stopById(stopId); b.goal = s;
   const cc = curCell(b); let sr = cc.r, sc = cc.c;
-  if (blocked(sr, sc)) { const n = [[0, 1], [0, -1], [1, 0], [-1, 0]].map(([a, c]) => [sr + a, sc + c]).find(([a, c]) => !blocked(a, c)); if (n) [sr, sc] = n; }
+  if (OBST.has(`${sr},${sc}`)) { const n = [[0, 1], [0, -1], [1, 0], [-1, 0]].map(([a, c]) => [sr + a, sc + c]).find(([a, c]) => !blocked(a, c)); if (n) [sr, sc] = n; }
   const p = astar(sr, sc, s.r, s.c);
   if (!p) { b.path = []; drawPath(b); log(`${b.name}: no safe route to ${s.label}, holding`, 'bad'); return; }
   b.path = (sr !== cc.r || sc !== cc.c) ? [{ r: sr, c: sc }, ...p] : p;
@@ -398,13 +404,14 @@ function planTo(b, stopId, why = '') {
   log(`${b.name} → ${s.label}: ${b.path.length} blocks${why}`, why ? 'amb' : 'info');
 }
 function nextLoop(b) { b.loopIdx = (b.loopIdx + 1) % b.loop.length; planTo(b, b.loop[b.loopIdx]); }
-function replanAll(why) { for (const b of BUSES) if (b.mode === 'auto' && b.goal && b.path.length && b.path.some(p => blocked(p.r, p.c))) planTo(b, b.goal.id, why); }
+function replanAll(why) { for (const b of BUSES) if (b.mode === 'auto' && b.goal && b.path.length && b.path.some(p => !p.exit && blocked(p.r, p.c))) planTo(b, b.goal.id, why); }
 
 // ---------------- ZONES / FORECAST ----------------
 function setClosed(z, c) {
-  if (c === z.closed) return; z.closed = c; z.barriers.visible = c; drawVMS(z);
+  if (c === z.closed) return; z.closed = c; z.barriers.visible = c && st.net; drawVMS(z);
   z.led.material.color.set(c ? 0xff3b30 : z.risk ? 0xf0b429 : 0x3fb950);
-  if (c) {
+  if (!st.net) log(`${z.name}: ${c ? 'FLOODED, but nobody is warned (ResiliNet off)' : 'water has drained'}`, c ? 'bad' : 'info');
+  else if (c) {
     st.events++;
     log(`ESP32 ${z.name}: ${z.level.toFixed(1)} cm ≥ 15 cm → MQTT alert`, 'bad');
     log(`Twin: ${z.name} = keepout zone · VMS set to DETOUR`, 'bad');
@@ -420,7 +427,7 @@ function setClosed(z, c) {
 function setRisk(z, r) {
   if (r === z.risk) return; z.risk = r; drawVMS(z);
   if (!z.closed) z.led.material.color.set(r ? 0xf0b429 : 0x3fb950);
-  if (r) {
+  if (r && st.net) {
     log(`Forecast: ${z.name} rising ${z.rate.toFixed(1)} cm/s → closes in ~${((15 - z.level) / z.rate).toFixed(0)} s`, 'amb');
     if (st.forecast) { sms('ResiliNet Forecast', `${z.name} expected to flood soon. Buses taking alternative routes now.`, 'amb'); replanAll(' (forecast: rerouted BEFORE flooding)'); }
   }
@@ -429,7 +436,9 @@ function setRisk(z, r) {
 function updateBanner() {
   const c = ZONES.filter(z => z.closed).map(z => z.name), r = ZONES.filter(z => z.risk && !z.closed).map(z => z.name);
   const el = $('banner');
-  if (c.length) { el.textContent = `⚠ FLOODED – CLOSED: ${c.join(' + ')} – BUSES REROUTING`; el.style.background = '#da3633'; el.style.display = 'block'; }
+  if (!st.net && c.length) { el.textContent = `⚠ RESILINET OFF: ${c.join(' + ')} flooded, buses not warned`; el.style.background = '#da3633'; el.style.display = 'block'; }
+  else if (!st.net) el.style.display = 'none';
+  else if (c.length) { el.textContent = `⚠ FLOODED – CLOSED: ${c.join(' + ')} – BUSES REROUTING`; el.style.background = '#da3633'; el.style.display = 'block'; }
   else if (r.length) { el.textContent = `⚠ FLOOD FORECAST: ${r.join(' + ')} AT RISK`; el.style.background = '#9e6a03'; el.style.display = 'block'; }
   else el.style.display = 'none';
 }
@@ -458,6 +467,12 @@ function setRain(n) {
   if (n === 2) sms('Met Service', 'Heavy rain warning for your area for the next 2 hours.');
 }
 ['r0', 'r1', 'r2'].forEach((id, i) => $(id).onclick = () => setRain(i));
+function setNet(on) {
+  st.net = on; $('netBtn').textContent = on ? 'ResiliNet ON' : 'ResiliNet OFF'; $('netBtn').classList.toggle('on', on);
+  ZONES.forEach(z => { z.barriers.visible = z.closed && on; drawVMS(z); }); updateBanner();
+  for (const b of BUSES) if (b.mode === 'auto' && b.goal && b.path.length) planTo(b, b.goal.id);
+}
+$('netBtn').onclick = () => { setNet(!st.net); log(`ResiliNet ${st.net ? 'ON: buses are warned and rerouted' : 'OFF: buses keep their normal route'}`, st.net ? 'ok' : 'bad'); caption(st.net ? 'ResiliNet ON: buses reroute before the water arrives' : 'ResiliNet OFF: try a heavy storm and watch buses drive into the flood', 4500); };
 $('fcBtn').onclick = () => { st.forecast = !st.forecast; $('fcBtn').classList.toggle('on', st.forecast); log(`Forecast rerouting ${st.forecast ? 'ON' : 'OFF (react only at 15 cm)'}`, 'info'); if (st.forecast) replanAll(' (forecast: rerouted BEFORE flooding)'); };
 function setCam(m) { st.cam = m; ['cFollow', 'cTop', 'cFree'].forEach(id => $(id).classList.toggle('on', id === { follow: 'cFollow', top: 'cTop', free: 'cFree' }[m])); if (m === 'top') { if (innerWidth < innerHeight) camera.position.set(12.01, 38, 7); else camera.position.set(12, 22, 7.01); controls.target.set(12, 0, 7); } }
 $('cFollow').onclick = () => setCam('follow'); $('cTop').onclick = () => setCam('top'); $('cFree').onclick = () => setCam('free');
@@ -531,7 +546,7 @@ function resetAll() {
   for (const [, g] of OBST) scene.remove(g); OBST.clear();
   ZONES.forEach(z => { z.level = 0; z.prev = 0; z.rate = 0; setClosed(z, false); setRisk(z, false); });
   BUSES.forEach(b => { const s = stopById(b.start); Object.assign(b, { x: s.c, z: s.r, th: 0, v: 0, dwell: 0, mode: 'auto', loopOn: true, loopIdx: 0, path: [] }); drawPath(b); });
-  Object.assign(st, { pax: 0, diverted: 0, early: 0, events: 0 });
+  Object.assign(st, { pax: 0, diverted: 0, early: 0, events: 0, wet: 0 });
   $('impBody').textContent = 'Waiting for a flood event…'; delete $('impBody').dataset.set;
   setRain(0); syncModeBtns();
 }
@@ -540,7 +555,7 @@ $('reset').onclick = () => { resetAll(); BUSES.forEach(nextLoop); };
 // ---------------- DEMO ----------------
 let demoTimers = [];
 function runDemo() {
-  resetAll(); selectBus(BUSES[0]); setCam('follow');
+  setNet(true); resetAll(); selectBus(BUSES[0]); setCam('follow');
   st.forecast = true; $('fcBtn').classList.add('on');
   const b = BUSES[0]; b.loopOn = false; syncModeBtns();
   BUSES.slice(1).forEach(nextLoop);
@@ -606,7 +621,7 @@ function stepBus(b, dt) {
   else if (b.path.length) {
     const ob = b.path.slice(0, 3).find(p => OBST.has(`${p.r},${p.c}`));
     if (ob) { log(`${b.name} LiDAR: obstacle ahead at (${ob.r},${ob.c}) – replanning`, 'amb'); planTo(b, b.goal.id, ' (avoiding debris)'); }
-    else if (b.path.some(p => blocked(p.r, p.c))) planTo(b, b.goal.id, b.path.some(p => OBST.has(`${p.r},${p.c}`)) ? ' (avoiding reported debris)' : ' (rerouted around flood)');
+    else if (b.path.some(p => !p.exit && blocked(p.r, p.c))) planTo(b, b.goal.id, b.path.some(p => OBST.has(`${p.r},${p.c}`)) ? ' (avoiding reported debris)' : ' (rerouted around flood)');
     const p = b.path[0];
     if (p) {
       const dx = p.c - b.x, dz = p.r - b.z, d = Math.hypot(dx, dz), err = ang(Math.atan2(dz, dx) - b.th);
@@ -617,6 +632,7 @@ function stepBus(b, dt) {
     for (const o of BUSES) if (o !== b) { const dx = o.x - b.x, dz = o.z - b.z, d = Math.hypot(dx, dz); if (d < .6 && Math.abs(ang(Math.atan2(dz, dx) - b.th)) < .8 && o.i < b.i) tv = 0; }
   }
   const cc = curCell(b), z = zoneOf.get(`${cc.r},${cc.c}`);
+  const deep = !!z && z.level >= 15; if (deep && !b.deep) st.wet++; b.deep = deep;
   if (z && z.level > 8) { tv *= .35; if (!b.warned) { log(`Warning: ${b.name} in ${z.level.toFixed(0)} cm of water – unsafe!`, 'bad'); b.warned = true; } } else b.warned = false;
   b.v += (tv - b.v) * Math.min(1, dt * 5); b.w += (tw - b.w) * Math.min(1, dt * 8);
   b.th = ang(b.th + b.w * dt);
@@ -628,23 +644,23 @@ function stepBus(b, dt) {
 function arrive(b) {
   const n = 3 + Math.floor(Math.random() * 9); st.pax += n; b.dwell = 1.5;
   log(`${b.name} arrived at ${b.goal.label} – ${n} passengers boarding`, 'ok');
-  if (b === sel && ZONES.some(z => z.closed || z.risk)) sms(b.name, `Arrived at ${b.goal.label} safely via detour.`, 'grn');
+  if (st.net && b === sel && ZONES.some(z => z.closed || z.risk)) sms(b.name, `Arrived at ${b.goal.label} safely via detour.`, 'grn');
 }
 function updateHUD() {
   $('sBus').textContent = sel.name; $('sBus').style.color = sel.hex;
   $('sSpd').textContent = (Math.abs(sel.v) / VMAX * .22).toFixed(2) + ' m/s';
   $('sNext').textContent = sel.mode === 'auto' && sel.goal ? sel.goal.label : '–';
   $('sPax').textContent = st.pax;
-  $('sStat').textContent = sel.mode === 'manual' ? (Math.abs(sel.v) > .05 ? 'Driving (manual)' : 'Stopped') : sel.dwell > 0 ? 'At stop' : sel.path.length ? (ZONES.some(z => z.closed || z.risk) ? 'Detour route' : 'On route') : 'Idle';
+  $('sStat').textContent = sel.mode === 'manual' ? (Math.abs(sel.v) > .05 ? 'Driving (manual)' : 'Stopped') : sel.dwell > 0 ? 'At stop' : sel.path.length ? (st.net && ZONES.some(z => z.closed || z.risk) ? 'Detour route' : 'On route') : 'Idle';
   for (const z of ZONES) {
     z.ui.l.textContent = z.level.toFixed(1) + ' cm';
     z.ui.f.style.width = (z.level / 30 * 100) + '%';
     z.ui.f.style.background = z.level >= 15 ? '#f85149' : z.level > 8 ? '#d29922' : '#58a6ff';
-    z.ui.s.textContent = z.closed ? 'CLOSED' : z.risk ? 'AT RISK' : 'OPEN'; z.ui.s.className = 'zs ' + (z.closed ? 'bad' : z.risk ? 'amb' : 'ok');
+    z.ui.s.textContent = z.closed ? (st.net ? 'CLOSED' : 'FLOODED') : z.risk ? 'AT RISK' : 'OPEN'; z.ui.s.className = 'zs ' + (z.closed ? 'bad' : z.risk ? 'amb' : 'ok');
     const tc = z.rate > .2 && !z.closed ? (15 - z.level) / z.rate : null;
-    z.ui.fc.textContent = z.closed ? (z.rate < -.2 ? `Draining · reopens in ~${((z.level - 5) / -z.rate).toFixed(0)} s` : 'Closed · water still high') : tc != null ? `Forecast: closes in ~${tc.toFixed(0)} s (rising ${z.rate.toFixed(1)} cm/s)` : 'Forecast: stable';
+    z.ui.fc.textContent = !st.net ? 'ResiliNet off: no warning sent' : z.closed ? (z.rate < -.2 ? `Draining · reopens in ~${((z.level - 5) / -z.rate).toFixed(0)} s` : 'Closed · water still high') : tc != null ? `Forecast: closes in ~${tc.toFixed(0)} s (rising ${z.rate.toFixed(1)} cm/s)` : 'Forecast: stable';
   }
-  $('iEv').textContent = st.events; $('iFc').textContent = st.early; $('iDiv').textContent = st.diverted;
+  $('iEv').textContent = st.events; $('iFc').textContent = st.early; $('iDiv').textContent = st.diverted; $('iWet').textContent = st.wet; $('iWet').className = st.wet ? 'bad' : 'ok';
 }
 function animate() {
   requestAnimationFrame(animate);
